@@ -1,6 +1,6 @@
 {
   "name": "effect-zip",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "description": "Effect-native ZIP and ZIP64 archive reader, writer, and streaming engine with Zip Slip and zip-bomb protection",
   "keywords": [
     "archive",

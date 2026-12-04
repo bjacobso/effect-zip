@@ -1,4 +1,5 @@
 import { Effect, Stream } from "effect";
+import { Zip } from "effect/encoding";
 import * as Codec from "./Codec.js";
 import { crc32, createCrc32 } from "./Crc32.js";
 import { ZipCompressionError, ZipLimitError, ZipParseError, ZipPathError } from "./Diagnostic.js";
@@ -358,6 +359,51 @@ export const createZip = (
 
     const forceZip64 = options?.forceZip64 ?? false;
     const defaultCompression = options?.compression;
+    const hasComments =
+      options?.comment !== undefined || entries.some((entry) => entry.comment !== undefined);
+
+    // Delegate to effect/encoding Zip.encode() when no archive/entry comments or forced ZIP64 are requested
+    if (!forceZip64 && !hasComments) {
+      const effectEntries: Array<Zip.ContentEntry> = [];
+      for (const input of entries) {
+        const isDirectory = input.isDirectory === true || input.name.endsWith("/");
+        const cleanName = yield* normalizeEntryName(input.name, isDirectory, limits);
+        const rawData = isDirectory ? new Uint8Array(0) : toBytes(input.data);
+        yield* Limits.checkMaxEntryBytes(rawData.byteLength, limits, cleanName);
+
+        const requestedCompression = input.compression ?? defaultCompression;
+        const method: Zip.Method =
+          isDirectory || rawData.byteLength === 0 || requestedCompression === "store"
+            ? "Store"
+            : "Deflate";
+
+        const mode = input.unixMode !== undefined ? input.unixMode & 0o7777 : undefined;
+        const entryOpts: Zip.FileOptions = {
+          method,
+          ...(input.lastModified !== undefined ? { mtime: input.lastModified } : {}),
+          ...(mode !== undefined ? { mode } : {}),
+        };
+
+        effectEntries.push(
+          isDirectory
+            ? Zip.directory(cleanName, entryOpts)
+            : Zip.file(cleanName, rawData, entryOpts),
+        );
+      }
+
+      const encodedStream = Stream.fromIterable(effectEntries).pipe(
+        Stream.pipeThroughChannel(Zip.encode()),
+        Stream.mapError(
+          (err) =>
+            new ZipCompressionError({
+              message: err.message,
+              cause: err,
+            }),
+        ),
+      );
+      return yield* StreamAdapter.collectBytes(encodedStream, limits.maxBytes);
+    }
+
     const archiveCommentBytes =
       options?.comment !== undefined ? textEncoder.encode(options.comment) : new Uint8Array(0);
 

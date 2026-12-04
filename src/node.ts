@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import * as nodePath from "node:path";
 import { Readable } from "node:stream";
-import { Cause, Data, Effect, Exit, Fiber, FileSystem, Option, Scope, Stream } from "effect";
+import { Cause, Data, Effect, Exit, Fiber, FileSystem, Option, Path, Scope, Stream } from "effect";
 import {
   ZipCompressionError,
   ZipLimitError,
@@ -90,6 +90,180 @@ export const writeZipFile = (
     ),
   );
 
+interface PathOps {
+  readonly resolve: (...paths: ReadonlyArray<string>) => string;
+  readonly dirname: (path: string) => string;
+  readonly join: (...paths: ReadonlyArray<string>) => string;
+  readonly relative: (from: string, to: string) => string;
+  readonly sep: string;
+}
+
+const getPathOps: Effect.Effect<PathOps> = Effect.serviceOption(Path.Path).pipe(
+  Effect.map(
+    Option.match({
+      onSome: (pathService): PathOps => ({
+        resolve: (...paths) => pathService.resolve(...paths),
+        dirname: (p) => pathService.dirname(p),
+        join: (...paths) => pathService.join(...paths),
+        relative: (from, to) => pathService.relative(from, to),
+        sep: pathService.sep,
+      }),
+      onNone: (): PathOps => ({
+        resolve: (...paths) => nodePath.resolve(...paths),
+        dirname: (p) => nodePath.dirname(p),
+        join: (...paths) => nodePath.join(...paths),
+        relative: (from, to) => nodePath.relative(from, to),
+        sep: nodePath.sep,
+      }),
+    }),
+  ),
+);
+
+const makeDirRecursive = (dirPath: string, message: string): Effect.Effect<void, ZipNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService.makeDirectory(dirPath, { recursive: true }).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ZipNodeFsError({
+                  operation: "mkdir",
+                  path: dirPath,
+                  message,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: () => fs.mkdir(dirPath, { recursive: true }).then(() => undefined),
+            catch: (cause) =>
+              new ZipNodeFsError({
+                operation: "mkdir",
+                path: dirPath,
+                message,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
+interface DirEntryInfo {
+  readonly name: string;
+  readonly kind: "file" | "directory" | "other";
+}
+
+const readDirEntries = (
+  dirPath: string,
+  pathOps: PathOps,
+): Effect.Effect<ReadonlyArray<DirEntryInfo>, ZipNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          Effect.gen(function* () {
+            const names = yield* fsService.readDirectory(dirPath).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ZipNodeFsError({
+                    operation: "readdir",
+                    path: dirPath,
+                    message: `Failed to read directory "${dirPath}"`,
+                    cause,
+                  }),
+              ),
+            );
+            const entries: Array<DirEntryInfo> = [];
+            for (const name of names) {
+              const fullPath = pathOps.join(dirPath, name);
+              const info = yield* fsService.lstat(fullPath).pipe(
+                Effect.mapError(
+                  (cause) =>
+                    new ZipNodeFsError({
+                      operation: "stat",
+                      path: fullPath,
+                      message: `Failed to stat "${fullPath}"`,
+                      cause,
+                    }),
+                ),
+              );
+              entries.push({
+                name,
+                kind:
+                  info.type === "Directory" ? "directory" : info.type === "File" ? "file" : "other",
+              });
+            }
+            return entries;
+          }),
+        onNone: () =>
+          Effect.tryPromise({
+            try: async () => {
+              const dirents = await fs.readdir(dirPath, { withFileTypes: true });
+              return dirents.map((d): DirEntryInfo => ({
+                name: d.name,
+                kind: d.isDirectory() ? "directory" : d.isFile() ? "file" : "other",
+              }));
+            },
+            catch: (cause) =>
+              new ZipNodeFsError({
+                operation: "readdir",
+                path: dirPath,
+                message: `Failed to read directory "${dirPath}"`,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
+interface StatSummary {
+  readonly mtime: Date;
+  readonly mode: number;
+}
+
+const statPath = (
+  targetPath: string,
+  message: string,
+): Effect.Effect<StatSummary, ZipNodeFsError> =>
+  Effect.serviceOption(FileSystem.FileSystem).pipe(
+    Effect.flatMap(
+      Option.match({
+        onSome: (fsService) =>
+          fsService.stat(targetPath).pipe(
+            Effect.map((info): StatSummary => ({
+              mtime: Option.getOrElse(info.mtime, () => new Date(0)),
+              mode: info.mode,
+            })),
+            Effect.mapError(
+              (cause) =>
+                new ZipNodeFsError({
+                  operation: "stat",
+                  path: targetPath,
+                  message,
+                  cause,
+                }),
+            ),
+          ),
+        onNone: () =>
+          Effect.tryPromise({
+            try: async (): Promise<StatSummary> => {
+              const s = await fs.stat(targetPath);
+              return { mtime: s.mtime, mode: s.mode };
+            },
+            catch: (cause) =>
+              new ZipNodeFsError({
+                operation: "stat",
+                path: targetPath,
+                message,
+                cause,
+              }),
+          }),
+      }),
+    ),
+  );
+
 const isZipArchive = (value: unknown): value is Reader.ZipArchive =>
   typeof value === "object" &&
   value !== null &&
@@ -101,6 +275,7 @@ const ensureConfinedPath = (
   resolvedRoot: string,
   entryName: string,
   limits: Limits.ZipLimits,
+  pathOps: PathOps,
 ): Effect.Effect<string, ZipPathError> =>
   Effect.gen(function* () {
     const strictLimits: Limits.ZipLimits = {
@@ -110,10 +285,10 @@ const ensureConfinedPath = (
     };
     const clean = yield* Limits.sanitizeZipPath(entryName, strictLimits);
     const relative = clean.replace(/\/+$/, "");
-    const resolvedTarget = nodePath.resolve(resolvedRoot, relative);
-    const rootPrefix = resolvedRoot.endsWith(nodePath.sep)
+    const resolvedTarget = pathOps.resolve(resolvedRoot, relative);
+    const rootPrefix = resolvedRoot.endsWith(pathOps.sep)
       ? resolvedRoot
-      : `${resolvedRoot}${nodePath.sep}`;
+      : `${resolvedRoot}${pathOps.sep}`;
 
     if (resolvedTarget !== resolvedRoot && !resolvedTarget.startsWith(rootPrefix)) {
       return yield* Effect.fail(
@@ -146,6 +321,7 @@ export const extractZipToDir = (
   | ZipNodeFsError
 > =>
   Effect.gen(function* () {
+    const pathOps = yield* getPathOps;
     const limits = yield* Limits.getLimits(options?.limits);
     const archive = isZipArchive(input)
       ? input
@@ -157,61 +333,28 @@ export const extractZipToDir = (
           },
         });
 
-    const resolvedRoot = nodePath.resolve(targetDir);
-    yield* Effect.tryPromise({
-      try: () => fs.mkdir(resolvedRoot, { recursive: true }),
-      catch: (cause) =>
-        new ZipNodeFsError({
-          operation: "mkdir",
-          path: resolvedRoot,
-          message: `Failed to create extraction directory "${resolvedRoot}"`,
-          cause,
-        }),
-    });
+    const resolvedRoot = pathOps.resolve(targetDir);
+    yield* makeDirRecursive(
+      resolvedRoot,
+      `Failed to create extraction directory "${resolvedRoot}"`,
+    );
 
     const extracted: Array<string> = [];
     const fileData = yield* archive.extractAll();
 
     for (const entry of archive.entries) {
-      const destPath = yield* ensureConfinedPath(resolvedRoot, entry.rawName, limits);
+      const destPath = yield* ensureConfinedPath(resolvedRoot, entry.rawName, limits, pathOps);
       if (entry.isDirectory) {
-        yield* Effect.tryPromise({
-          try: () => fs.mkdir(destPath, { recursive: true }),
-          catch: (cause) =>
-            new ZipNodeFsError({
-              operation: "mkdir",
-              path: destPath,
-              message: `Failed to create directory "${destPath}"`,
-              cause,
-            }),
-        });
+        yield* makeDirRecursive(destPath, `Failed to create directory "${destPath}"`);
         extracted.push(entry.name);
         continue;
       }
 
-      const parentDir = nodePath.dirname(destPath);
-      yield* Effect.tryPromise({
-        try: () => fs.mkdir(parentDir, { recursive: true }),
-        catch: (cause) =>
-          new ZipNodeFsError({
-            operation: "mkdir",
-            path: parentDir,
-            message: `Failed to create parent directory "${parentDir}"`,
-            cause,
-          }),
-      });
+      const parentDir = pathOps.dirname(destPath);
+      yield* makeDirRecursive(parentDir, `Failed to create parent directory "${parentDir}"`);
 
       const bytes = fileData.get(entry.name) ?? new Uint8Array(0);
-      yield* Effect.tryPromise({
-        try: () => fs.writeFile(destPath, bytes),
-        catch: (cause) =>
-          new ZipNodeFsError({
-            operation: "write",
-            path: destPath,
-            message: `Failed to write extracted file "${destPath}"`,
-            cause,
-          }),
-      });
+      yield* writeZipFile(destPath, bytes);
       extracted.push(entry.name);
     }
 
@@ -227,39 +370,21 @@ const collectDirEntries = (
   currentDir: string,
   includeEmptyDirs: boolean,
   out: Array<Writer.ZipEntryInput>,
+  pathOps: PathOps,
 ): Effect.Effect<void, ZipNodeFsError> =>
   Effect.gen(function* () {
-    const dirEntries = yield* Effect.tryPromise({
-      try: () => fs.readdir(currentDir, { withFileTypes: true }),
-      catch: (cause) =>
-        new ZipNodeFsError({
-          operation: "readdir",
-          path: currentDir,
-          message: `Failed to read directory "${currentDir}"`,
-          cause,
-        }),
-    });
-
+    const dirEntries = yield* readDirEntries(currentDir, pathOps);
     const sorted = [...dirEntries].sort((a, b) => a.name.localeCompare(b.name));
 
     for (const dirent of sorted) {
-      const fullPath = nodePath.join(currentDir, dirent.name);
-      const relPath = nodePath.relative(rootDir, fullPath).split(nodePath.sep).join("/");
+      const fullPath = pathOps.join(currentDir, dirent.name);
+      const relPath = pathOps.relative(rootDir, fullPath).split(pathOps.sep).join("/");
 
-      if (dirent.isDirectory()) {
+      if (dirent.kind === "directory") {
         const beforeCount = out.length;
-        yield* collectDirEntries(rootDir, fullPath, includeEmptyDirs, out);
+        yield* collectDirEntries(rootDir, fullPath, includeEmptyDirs, out, pathOps);
         if (includeEmptyDirs && out.length === beforeCount) {
-          const stat = yield* Effect.tryPromise({
-            try: () => fs.stat(fullPath),
-            catch: (cause) =>
-              new ZipNodeFsError({
-                operation: "stat",
-                path: fullPath,
-                message: `Failed to stat directory "${fullPath}"`,
-                cause,
-              }),
-          });
+          const stat = yield* statPath(fullPath, `Failed to stat directory "${fullPath}"`);
           out.push({
             name: `${relPath}/`,
             isDirectory: true,
@@ -267,18 +392,9 @@ const collectDirEntries = (
             unixMode: stat.mode,
           });
         }
-      } else if (dirent.isFile()) {
+      } else if (dirent.kind === "file") {
         const [stat, data] = yield* Effect.all([
-          Effect.tryPromise({
-            try: () => fs.stat(fullPath),
-            catch: (cause) =>
-              new ZipNodeFsError({
-                operation: "stat",
-                path: fullPath,
-                message: `Failed to stat file "${fullPath}"`,
-                cause,
-              }),
-          }),
+          statPath(fullPath, `Failed to stat file "${fullPath}"`),
           readZipFile(fullPath),
         ]);
         out.push({
@@ -296,13 +412,15 @@ export const zipDir = (
   options?: ZipDirOptions,
 ): Effect.Effect<Uint8Array, ZipCompressionError | ZipLimitError | ZipPathError | ZipNodeFsError> =>
   Effect.gen(function* () {
-    const resolvedRoot = nodePath.resolve(sourceDir);
+    const pathOps = yield* getPathOps;
+    const resolvedRoot = pathOps.resolve(sourceDir);
     const entries: Array<Writer.ZipEntryInput> = [];
     yield* collectDirEntries(
       resolvedRoot,
       resolvedRoot,
       options?.includeEmptyDirs ?? true,
       entries,
+      pathOps,
     );
     return yield* Writer.createZip(entries, options);
   });

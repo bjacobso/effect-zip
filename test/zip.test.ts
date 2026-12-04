@@ -183,8 +183,10 @@ describe("ZIP error handling and security", () => {
       createZip([{ name: "data.txt", data: "integrity check", compression: "store" }]),
     );
     const corrupted = zipBytes.slice();
-    // Flip a byte inside the stored payload right after LFH (30 + 8 = 38)
-    corrupted[38] = corrupted[38]! ^ 0xff;
+    const view = new DataView(corrupted.buffer, corrupted.byteOffset, corrupted.byteLength);
+    // Flip a byte inside the stored payload right after LFH (30 + nameLen + extraLen)
+    const payloadOffset = 30 + view.getUint16(26, true) + view.getUint16(28, true);
+    corrupted[payloadOffset] = corrupted[payloadOffset]! ^ 0xff;
 
     const result = await Effect.runPromise(
       Effect.result(

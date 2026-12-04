@@ -1,5 +1,5 @@
 ---
-"effect-zip": patch
+"effect-zip": minor
 ---
 
-Honor Effect's built-in `FileSystem` and `Path` services across all `effect-zip/node` helpers (`extractZipToDir`, `zipDir`, `readZipFile`, `writeZipFile`) when provided in context, with zero-requirement fallback to Node `fs`/`path`.
+Wrap `effect/encoding`'s `Zip` (`Zip.encode` / `Zip.decode`) underneath `effect-zip`'s DSL, add streaming `parseZipStream` with full `ZipLimits` (Zip Slip, max entries, max entry/total bytes), and honor Effect's built-in `FileSystem` and `Path` services across all `effect-zip/node` helpers.

@@ -1,4 +1,5 @@
-import { Effect } from "effect";
+import { Effect, Function as Fn, Stream } from "effect";
+import { Zip } from "effect/encoding";
 import * as Codec from "./Codec.js";
 import { crc32 } from "./Crc32.js";
 import {
@@ -9,6 +10,7 @@ import {
   ZipUnsupportedError,
 } from "./Diagnostic.js";
 import * as Limits from "./Limits.js";
+import * as StreamAdapter from "./StreamAdapter.js";
 
 const SIG_LOCAL_FILE_HEADER = 0x04034b50;
 const SIG_CENTRAL_DIRECTORY = 0x02014b50;
@@ -638,3 +640,113 @@ export const openZip = (
       extractAll,
     };
   });
+
+export interface ZipStreamEntry {
+  readonly name: string;
+  readonly rawName: string;
+  readonly isDirectory: boolean;
+  readonly method: Zip.Method;
+  readonly lastModified: Date;
+  readonly size: number;
+  readonly data: Uint8Array;
+}
+
+const mapZipError = (
+  err: Zip.ZipError,
+): ZipParseError | ZipCompressionError | ZipUnsupportedError => {
+  if (err.kind === "Unsupported") {
+    return new ZipUnsupportedError({ message: err.message, feature: "zip-feature" });
+  }
+  if (err.kind === "InvalidData") {
+    return new ZipCompressionError({ message: err.message, cause: err });
+  }
+  return new ZipParseError({ message: err.message, cause: err });
+};
+
+const parseZipStreamImpl = <E, R>(
+  stream: Stream.Stream<Uint8Array, E, R>,
+  options?: OpenZipOptions,
+): Stream.Stream<
+  ZipStreamEntry,
+  E | ZipParseError | ZipCompressionError | ZipLimitError | ZipPathError | ZipUnsupportedError,
+  R
+> =>
+  Stream.unwrap(
+    Effect.map(Limits.getLimits(options?.limits), (limits) => {
+      let totalInputBytes = 0;
+      let entryCount = 0;
+      let totalDecompressedBytes = 0;
+
+      const boundedInput = stream.pipe(
+        Stream.mapEffect((chunk) => {
+          totalInputBytes += chunk.byteLength;
+          return Limits.checkMaxBytes(totalInputBytes, limits).pipe(Effect.as(chunk));
+        }),
+      );
+
+      return boundedInput.pipe(
+        Stream.pipeThroughChannel(Zip.decode()),
+        Stream.mapError(
+          (err): E | ZipParseError | ZipCompressionError | ZipLimitError | ZipUnsupportedError =>
+            Zip.isZipError(err) ? mapZipError(err) : err,
+        ),
+        Stream.mapEffect((entry) =>
+          Effect.gen(function* () {
+            entryCount += 1;
+            yield* Limits.checkMaxEntries(entryCount, limits);
+
+            const rawName = entry.header.path;
+            const isDirectory = entry.header.type === "Directory" || rawName.endsWith("/");
+            const sanitized = yield* Limits.sanitizeZipPath(rawName, limits);
+            const name = isDirectory && !sanitized.endsWith("/") ? `${sanitized}/` : sanitized;
+
+            if (entry.header.size !== undefined) {
+              yield* Limits.checkMaxEntryBytes(entry.header.size, limits, name);
+            }
+
+            const data = yield* StreamAdapter.collectBytes(entry.body, limits.maxEntryBytes).pipe(
+              Effect.mapError(
+                (
+                  err,
+                ): E | ZipParseError | ZipCompressionError | ZipLimitError | ZipUnsupportedError =>
+                  Zip.isZipError(err) ? mapZipError(err) : err,
+              ),
+            );
+
+            totalDecompressedBytes += data.byteLength;
+            yield* Limits.checkMaxTotalDecompressedBytes(totalDecompressedBytes, limits, name);
+
+            return {
+              name,
+              rawName,
+              isDirectory,
+              method: entry.header.method,
+              lastModified: entry.header.mtime,
+              size: data.byteLength,
+              data,
+            } satisfies ZipStreamEntry;
+          }),
+        ),
+      );
+    }),
+  );
+
+export const parseZipStream: {
+  (
+    options?: OpenZipOptions,
+  ): <E, R>(
+    self: Stream.Stream<Uint8Array, E, R>,
+  ) => Stream.Stream<
+    ZipStreamEntry,
+    E | ZipParseError | ZipCompressionError | ZipLimitError | ZipPathError | ZipUnsupportedError,
+    R
+  >;
+  <E, R>(
+    self: Stream.Stream<Uint8Array, E, R>,
+    options?: OpenZipOptions,
+  ): Stream.Stream<
+    ZipStreamEntry,
+    E | ZipParseError | ZipCompressionError | ZipLimitError | ZipPathError | ZipUnsupportedError,
+    R
+  >;
+} = Fn.dual((args) => Stream.isStream(args[0]), parseZipStreamImpl);

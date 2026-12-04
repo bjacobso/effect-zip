@@ -3,7 +3,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Effect, Result, Stream } from "effect";
 import { describe, expect, it } from "vitest";
-import { Crc32, Diagnostic, StreamAdapter, createZipStream, openZip } from "../src/index.js";
+import {
+  Crc32,
+  Diagnostic,
+  StreamAdapter,
+  createZip,
+  createZipStream,
+  openZip,
+  parseZipStream,
+} from "../src/index.js";
 import {
   extractZipToDir,
   fromNodeReadable,
@@ -205,6 +213,41 @@ describe("Node filesystem helpers", () => {
       await expect(fs.stat(escapedFile)).rejects.toThrow();
     } finally {
       await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it("streams createZip -> parseZipStream via effect/encoding Zip with limits enforced", async () => {
+    const zipBytes = await Effect.runPromise(
+      createZip([
+        { name: "docs/", isDirectory: true },
+        { name: "docs/readme.txt", data: "Hello streaming zip!", compression: "deflate" },
+        { name: "raw.txt", data: "stored bytes", compression: "store" },
+      ]),
+    );
+
+    const chunks: Array<Uint8Array> = [];
+    for (let i = 0; i < zipBytes.byteLength; i += 17) {
+      chunks.push(zipBytes.subarray(i, Math.min(i + 17, zipBytes.byteLength)));
+    }
+
+    const decoded = await Effect.runPromise(
+      Stream.fromIterable(chunks).pipe(parseZipStream(), Stream.runCollect),
+    );
+    const list = Array.from(decoded);
+    expect(list.map((e) => e.name)).toEqual(["docs/", "docs/readme.txt", "raw.txt"]);
+    expect(new TextDecoder().decode(list[1]!.data)).toBe("Hello streaming zip!");
+    expect(new TextDecoder().decode(list[2]!.data)).toBe("stored bytes");
+
+    const limitResult = await Effect.runPromise(
+      Stream.make(zipBytes).pipe(
+        parseZipStream({ limits: { maxEntryBytes: 5 } }),
+        Stream.runCollect,
+        Effect.result,
+      ),
+    );
+    expect(Result.isFailure(limitResult)).toBe(true);
+    if (Result.isFailure(limitResult)) {
+      expect(limitResult.failure).toBeInstanceOf(Diagnostic.ZipLimitError);
     }
   });
 });
